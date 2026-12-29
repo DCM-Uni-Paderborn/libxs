@@ -47,7 +47,7 @@ RUN="./predict_crystal.x ${CSV} 0.2 2 0"
 
 for MODE in none fisher setdiff rf; do
   OUT=$(${RUN} "${MODE}" gaps0.15 2>&1) || true
-  if ! echo "${OUT}" | grep -q "^Accuracy:"; then
+  if ! grep -q "^Accuracy:" <<< "$OUT"; then
     echo "${MODE} did not answer over a corpus with gaps"
     echo "${OUT}" | tail -3
     exit 1
@@ -57,7 +57,7 @@ done
 for MODE in pca hknn; do
   # a refusal is reported through the exit code as well as the text
   OUT=$(${RUN} "${MODE}" gaps0.15 2>&1) || true
-  if ! echo "${OUT}" | grep -q "^Refused:"; then
+  if ! grep -q "^Refused:" <<< "$OUT"; then
     echo "${MODE} accepted a corpus with gaps instead of refusing it"
     echo "${OUT}" | tail -3
     exit 1
@@ -67,7 +67,7 @@ done
 # the sentinel resolves to a real mode and the model reports which one, so a
 # caller can tell what was chosen
 OUT=$(${RUN} 2>&1) || true
-if ! echo "${OUT}" | grep -q "^Decomposition: .* (selected at build)$"; then
+if ! grep -q "^Decomposition: .* (selected at build)$" <<< "$OUT"; then
   echo "the default did not select a decomposition"
   echo "${OUT}" | tail -3
   exit 1
@@ -81,13 +81,13 @@ AUTO=$(echo "${OUT}" | sed -n 's|^Accuracy: [0-9]*/[0-9]* = \([0-9.]*\)%$|\1|p')
 PCA=""
 for MODE in none fisher setdiff pca rf hknn; do
   OUT=$(${RUN} "${MODE}" 2>&1) || true
-  if ! echo "${OUT}" | grep -q "^Accuracy:"; then
+  if ! grep -q "^Accuracy:" <<< "$OUT"; then
     echo "${MODE} failed on a corpus with no gaps at all"
     echo "${OUT}" | tail -3
     exit 1
   fi
   if [ "none" = "${MODE}" ] &&
-     ! echo "${OUT}" | grep -q "^Decomposition: RAW (requested)$"
+     ! grep -q "^Decomposition: RAW (requested)$" <<< "$OUT"
   then
     echo "a requested decomposition was not reported as requested"
     echo "${OUT}" | tail -3
@@ -122,29 +122,29 @@ fi
 # the contract around it: a selected mode stores its partition, and wherever a
 # corpus IS kept the rebuild must succeed rather than fail.
 OUT=$(TEST=1 ${RUN} 2>&1) || true
-if echo "${OUT}" | grep -q "^Reloaded: 0 clusters"; then
+if grep -q "^Reloaded: 0 clusters" <<< "$OUT"; then
   echo "a selected mode was stored without the partition a switch reads"
   exit 1
 fi
-if ! echo "${OUT}" | grep -qE "^Method switch: (.* to .* over [0-9]* entries|declined, .* kept no corpus to rebuild from)$"; then
+if ! grep -qE "^Method switch: (.* to .* over [0-9]* entries|declined, .* kept no corpus to rebuild from)$" <<< "$OUT"; then
   echo "a selected mode neither switched nor said why it could not"
   echo "${OUT}" | grep -E "^Reloaded|^Method switch" || echo "${OUT}" | tail -3
   exit 1
 fi
 # the corpus was there and the rebuild failed anyway, which is the regression
-if echo "${OUT}" | grep -q "^Method switch: declined by a model built as"; then
+if grep -q "^Method switch: declined by a model built as" <<< "$OUT"; then
   echo "a switch was declined by a model that had kept its corpus"
   echo "${OUT}" | grep -E "^Reloaded|^Method switch"
   exit 1
 fi
 
 OUT=$(TEST=1 ${RUN} rf 2>&1) || true
-if ! echo "${OUT}" | grep -q "^Method switch: declined"; then
+if ! grep -q "^Method switch: declined" <<< "$OUT"; then
   echo "a named mode was switched after storing, which its file cannot support"
   echo "${OUT}" | grep -E "^Reloaded|^Method switch" || echo "${OUT}" | tail -3
   exit 1
 fi
-if ! echo "${OUT}" | grep -q "^Reloaded: 0 clusters"; then
+if ! grep -q "^Reloaded: 0 clusters" <<< "$OUT"; then
   echo "a named mode stored a partition it never reads"
   exit 1
 fi

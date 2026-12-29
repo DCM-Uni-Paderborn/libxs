@@ -38,14 +38,14 @@ fi
 # an answer cites where it stands, and a question off the subject gets none
 OUT=$(echo "What does libxs_timer_tick do?" \
   | ./retrieval.x "${ROOT}"/documentation/*.md)
-if ! echo "${OUT}" | grep -q "^citation: .*libxs_timer\.md:[0-9]*), confidence"; then
+if ! grep -q "^citation: .*libxs_timer\.md:[0-9]*), confidence" <<< "$OUT"; then
   echo "an answer came without its citation"
   echo "${OUT}" | tail -3
   exit 1
 fi
 OUT=$(echo "What is the capital of France?" \
   | ./retrieval.x "${ROOT}"/documentation/*.md)
-if ! echo "${OUT}" | grep -q "^No answer in the given files"; then
+if ! grep -q "^No answer in the given files" <<< "$OUT"; then
   echo "a question off the subject was answered"
   echo "${OUT}" | tail -3
   exit 1

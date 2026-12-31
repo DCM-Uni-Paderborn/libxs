@@ -103,7 +103,7 @@ int main(int argc, char* argv[])
         vals[1] = darwin[t];
         libxs_predict_push(NULL, model, vals, NULL);
       }
-      if (EXIT_SUCCESS == libxs_predict_build(model, 0, 2, quality)) {
+      if (EXIT_SUCCESS == predict_build(model, 0, 2, quality)) {
         libxs_predict_query_t qi;
         LIBXS_MEMZERO(&qi);
         libxs_predict_query(model, &qi);
@@ -133,7 +133,7 @@ int main(int argc, char* argv[])
             vals[1] = darwin[t];
             libxs_predict_push(NULL, raw_model, vals, NULL);
           }
-          if (EXIT_SUCCESS == libxs_predict_build(raw_model, 0, 2, quality)) {
+          if (EXIT_SUCCESS == predict_build(raw_model, 0, 2, quality)) {
             libxs_predict_query_t rqi;
             LIBXS_MEMZERO(&rqi);
             libxs_predict_query(raw_model, &rqi);
@@ -156,7 +156,7 @@ int main(int argc, char* argv[])
           for (t = 0; t < train_end; ++t) {
             libxs_predict_push(NULL, solo_model, &tahiti[t], NULL);
           }
-          if (EXIT_SUCCESS == libxs_predict_build(solo_model, 0, 2, quality)) {
+          if (EXIT_SUCCESS == predict_build(solo_model, 0, 2, quality)) {
             libxs_predict_query_t sqi;
             LIBXS_MEMZERO(&sqi);
             libxs_predict_query(solo_model, &sqi);
@@ -207,7 +207,11 @@ static int load_noaa_slp(const char* filename, double** values, int* count)
           int col = 0, valid = 1;
           double row[12];
           double year_val = strtod(p, &endptr);
-          if (endptr == p) continue;
+          if (endptr == p) {
+            /* the tables that follow repeat the months, as anomalies */
+            if (0 < n) break;
+            continue;
+          }
           LIBXS_UNUSED(year_val);
           p = endptr;
           for (col = 0; col < 12; ++col) {

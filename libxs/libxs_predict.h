@@ -517,6 +517,17 @@ LIBXS_API void libxs_predict_set_quantity(libxs_predict_t* model, int quantity);
  * outputs; info describes the model's own forecast. Not with a series
  * differenced more than once. libxs_predict_set_series_persist or
  * LIBXS_PREDICT_PERSIST=0 leaves forecasts as the model gives them.
+ *
+ * Lines share in the forecast the same way: a linear forecast from the window
+ * (of every series), which carries on a trend or a cycle that no stored window
+ * matches. The build fits it to what precedes each of these splits, and the
+ * share (0, 1/4, ..., 1) of least error is taken where it lowers the error by
+ * at least 1%, or by 5% beside an ensemble, which is better than the single
+ * model that is scored. A model that is to answer with the mean
+ * (libxs_predict_set_central) has both decided by the squared error. There are
+ * no lines if a value is absent, if the window holds more than 1024 values, or
+ * if the series is short. libxs_predict_set_series_lines or
+ * LIBXS_PREDICT_LINES=0 turns them off.
  */
 LIBXS_API void libxs_predict_set_series(libxs_predict_t* model,
   int nseries, int window);
@@ -530,6 +541,14 @@ LIBXS_API void libxs_predict_set_series(libxs_predict_t* model,
  * Must be called before build.
  */
 LIBXS_API void libxs_predict_set_series_persist(libxs_predict_t* model,
+  int enable);
+
+/**
+ * Whether lines may share in a series forecast (see libxs_predict_set_series):
+ * enable == 0 for none, any other value (default) lets the held-back data
+ * decide. Must be called before build.
+ */
+LIBXS_API void libxs_predict_set_series_lines(libxs_predict_t* model,
   int enable);
 
 /**
@@ -655,10 +674,9 @@ LIBXS_API void libxs_predict_set_series_bank(libxs_predict_t* model,
  * chosen at the window a model without members would hold, rather than at its
  * own, the longest.
  *
- * Five windows lowered the forecast error of three of the four single series
- * the samples forecast, by 3 to 23%; they raised it on the fourth, where a
- * forest at one window did best, and on two series forecast together. Off by
- * default for that reason.
+ * Five windows lowered the forecast error of the four single series the samples
+ * forecast by 2 to 11%, and raised it by 3% on two series forecast together. Off
+ * by default, since every member adds to the build and to the model.
  *
  * Requires series mode. Must be called before build; LIBXS_PREDICT_ENSEMBLE
  * overrides it at build. The members are saved with the model.
@@ -679,7 +697,8 @@ LIBXS_API void libxs_predict_set_target(libxs_predict_t* model, int target);
  * LIBXS_PREDICT_PCA: principal component rotation + dim. reduction.
  * LIBXS_PREDICT_SETDIFF: auto feature selection via setdiff scores.
  * LIBXS_PREDICT_FISHER: auto feature selection via Fisher criterion.
- * LIBXS_PREDICT_RF: Random Forest classification or regression (per-output).
+ * LIBXS_PREDICT_RF: Random Forest classification or regression (per-output),
+ *   joined by boosted trees and lines unless libxs_predict_set_forest names its size.
  * LIBXS_PREDICT_HKNN: hierarchical kNN over a Fisher/Gini-guided
  *   kd-tree partition refined by Lloyd iterations.
  *
@@ -696,6 +715,10 @@ LIBXS_API void libxs_predict_set_target(libxs_predict_t* model, int target);
  * Scoring costs one build per candidate (per fold on a timeseries), so this is
  * requested rather than the default. Modes that cannot apply are skipped:
  * SPREAD needs at least two series, and PCA and HKNN cannot take absent inputs.
+ * Where the lines (libxs_predict_set_series_lines) forecast a series alone, RAW is
+ * taken, as the mode has no part in the answer.
+ * A series forecast of more than 12 steps is judged by 12 of them, spread evenly,
+ * as a forest grows its trees per step; the model built then forecasts every step.
  * A window requested as LIBXS_PREDICT_AUTO_WINDOW is resolved first, under the
  * default mode, and the trial then runs at that window; searching both jointly
  * costs the product of the two and was not worth it.
@@ -968,9 +991,35 @@ LIBXS_API void libxs_predict_set_floor(libxs_predict_t* model, double floor);
 LIBXS_API void libxs_predict_set_missing(libxs_predict_t* model, int enable);
 
 /**
+ * Whether an input is a category: its values are names (codes of a product, a
+ * region, a person) and their order says nothing. Non-zero says it is, zero says
+ * it is not, and negative (default) lets the build find out. A negative input
+ * applies the request to every input.
+ *
+ * The forest (LIBXS_PREDICT_RF) reads a category's levels beside its values: one
+ * input per level for up to a dozen of them, otherwise how many rows hold the
+ * row's level. By signal, an input of whole numbers is taken for a category with
+ * many levels where the rows per level jump from one level to the next, and with
+ * few levels where a straight line over them does not explain the outputs. The
+ * other modes read the values as they are, and inputs are passed as before.
+ *
+ * What the build settled on is saved with the model (format 3).
+ */
+LIBXS_API void libxs_predict_set_category(libxs_predict_t* model,
+  int input, int enable);
+
+/**
  * Size of the forest LIBXS_PREDICT_RF grows, and how deep its trees may go.
  *
- * ntrees > 0: that many trees per output (default 64).
+ * ntrees > 0: that many trees per output, and neither boosted trees nor lines.
+ * ntrees == 0 (default): 64 trees per output, joined by boosted trees. Each of
+ *   these is small and grown on what the trees before it leave wrong, until rows
+ *   held back stop improving. The same rows weigh the boosted trees against the
+ *   forest, which may leave the forest alone, and tell how deep these trees go and
+ *   whether they are better off with sums and differences of two inputs. Last,
+ *   they tell what share of the answer a linear model gets (logistic for a class).
+ *   A model takes longer to build and is larger with boosted trees; name the number
+ *   of trees to bound either.
  * max_depth > 0: that depth for every output.
  * max_depth == 0 (default): twice the base-2 logarithm of the entry count, as
  *   before.
@@ -1353,7 +1402,9 @@ LIBXS_API void libxs_predict_prob(libxs_lock_t* lock,
  * An output a forest answers (LIBXS_PREDICT_RF) reports its trees' votes, each
  * weighted by its leaf's share, plus one pseudo-vote spread over the classes,
  * raised to a power fitted at build on rows the trees left out (one unless it
- * clearly lowers their log-loss); novel is zero. It has no escape weights to learn, so it is scored without a
+ * clearly lowers their log-loss). Boosted trees, lines, and stored rows equal to
+ * the query join with the weights the build gave them (libxs_predict_set_forest).
+ * Novel is zero. It has no escape weights to learn, so it is scored without a
  * context only (with one, the result is 0).
  */
 LIBXS_API int libxs_predict_prob_observe(libxs_lock_t* lock,
@@ -1398,6 +1449,23 @@ LIBXS_API void libxs_predict_get(const libxs_predict_t* model, int index,
  */
 LIBXS_API double libxs_predict_get_weight(const libxs_predict_t* model,
   int index);
+
+/**
+ * The stored entries a query's answer is read from, as the vote of one output
+ * gathers them: indexes receives up to size positions as libxs_predict_get takes
+ * them, heaviest first, and weights (may be NULL) what each has in the vote.
+ * For a series, a position is the timestep at which the entry's window begins.
+ * Inputs equal to stored ones give those entries alone. An output that
+ * interpolates reads its cluster's fit, and a blended one several clusters:
+ * the entries are then the nearest of the nearest cluster, and not all the
+ * value came from. An ensemble's members are not asked, and neither are the
+ * last value and the lines that share in a series forecast.
+ * Returns the number of entries written: zero where no neighbours answer, as
+ * with a forest. The lock is as for libxs_predict_eval.
+ */
+LIBXS_API int libxs_predict_neighbors(libxs_lock_t* lock,
+  const libxs_predict_t* model, const double inputs[], int output,
+  int indexes[], double weights[], int size);
 
 /**
  * Predict output parameters for a batch of inputs.

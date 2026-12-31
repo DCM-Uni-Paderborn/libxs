@@ -29,6 +29,13 @@
  * margin gives the slice something it can resolve. Shortlisting therefore
  * guards a risk that is only large where it does not matter, at the price of
  * excluding the mode that would have won.
+ *
+ * That holds between two modes of like strength. The forest with its boosted
+ * trees is the strongest on most tables, and there the slice errs one way: the
+ * trial left it on eleven of 50 tables, and none of them gained. A mode other
+ * than the forest is therefore charged LIBXS_PREDICT_TRIALZ standard errors of
+ * its difference from the forest, entry by entry, so that it wins by a margin
+ * the slice resolves or not at all. A series is scored without the charge.
  */
 
 #if !defined(LIBXS_PREDICT_NDECOMPOSE)
@@ -55,6 +62,10 @@
 #if !defined(LIBXS_PREDICT_TRIALCAP)
 # define LIBXS_PREDICT_TRIALCAP 8192
 #endif
+/** Standard errors a mode must beat the forest by in the trial of a table. */
+#if !defined(LIBXS_PREDICT_TRIALZ)
+# define LIBXS_PREDICT_TRIALZ 2.0
+#endif
 #if !defined(LIBXS_PREDICT_BRIERCAP)
 # define LIBXS_PREDICT_BRIERCAP 64
 #endif
@@ -65,13 +76,16 @@
 #endif
 
 
-/** Candidate by index, ordered so that a prefix is a sensible shortlist. */
+/**
+ * Candidate by index, ordered so that a prefix is a sensible shortlist. The
+ * forest is the first, since the others are measured against it.
+ */
 LIBXS_API_INLINE int internal_libxs_predict_decompose_cand(int i)
 {
   int result;
   switch (i) {
-    case 0: result = LIBXS_PREDICT_RAW; break;
-    case 1: result = LIBXS_PREDICT_RF; break;
+    case 0: result = LIBXS_PREDICT_RF; break;
+    case 1: result = LIBXS_PREDICT_RAW; break;
     case 2: result = LIBXS_PREDICT_FISHER; break;
     case 3: result = LIBXS_PREDICT_HKNN; break;
     case 4: result = LIBXS_PREDICT_PCA; break;
@@ -291,6 +305,7 @@ LIBXS_API_INLINE libxs_predict_t* internal_libxs_predict_decompose_make(
     probe->missing_mode = model->missing_mode;
     probe->rf_ntrees = model->rf_ntrees;
     probe->rf_depth = model->rf_depth;
+    internal_libxs_predict_cat_request(probe, model);
     /**
      * The neighbour count reaches the probe too. Without it every count-bearing
      * mode was scored at the derived count while the model it stands for
@@ -348,6 +363,9 @@ LIBXS_API_INLINE libxs_predict_t* internal_libxs_predict_decompose_make(
  * order, so the tasks agree without a broadcast; a different team sums in a
  * different order, which can tip a near-tie, as in the mean/median trial.
  *
+ * The forest leaves its error per entry, and any mode scored after it is charged
+ * for the uncertainty of the difference (LIBXS_PREDICT_TRIALZ).
+ *
  * Returns a large value if the mode cannot be built, which is how a candidate
  * that fails on this corpus takes itself out of the running.
  */
@@ -362,7 +380,14 @@ LIBXS_API_INLINE double internal_libxs_predict_decompose_probe(
     libxs_predict_t* probe = internal_libxs_predict_decompose_make(model, mode,
       score, role);
     model->sync_partial = (double*)LIBXS_PREDICT_MALLOC(
-      (size_t)ntasks * sizeof(double), model->sync_partial_pool);
+      (size_t)ntasks * 3 * sizeof(double), model->sync_partial_pool);
+    if (LIBXS_PREDICT_RF == mode && NULL == model->sync_forest) {
+      model->sync_forest = (double*)LIBXS_PREDICT_MALLOC(
+        (size_t)model->nentries * sizeof(double), model->sync_forest_pool);
+      if (NULL != model->sync_forest) {
+        memset(model->sync_forest, 0, (size_t)model->nentries * sizeof(double));
+      }
+    }
     if (NULL == model->sync_partial || NULL == probe || 0 >= probe->nentries) {
       libxs_predict_destroy(probe);
       probe = NULL;
@@ -384,10 +409,11 @@ LIBXS_API_INLINE double internal_libxs_predict_decompose_probe(
       /* a class output's distribution: values, then masses */
       double* dist = (double*)LIBXS_PREDICT_MALLOC(
         (size_t)2 * LIBXS_PREDICT_BRIERCAP * sizeof(double), dist_pool);
-      double err = (NULL != pred) ? 0.0 : 1e30;
+      double err = (NULL != pred) ? 0.0 : 1e30, diff = 0, square = 0;
       for (i = 0; i < model->nentries; ++i) {
         if (1 == role[i]) {
           if (NULL != pred && tid == nval % ntasks) {
+            const double before = err;
             libxs_predict_eval(NULL, probe, model->entries[i].inputs, pred,
               NULL, 1);
             for (j = 0; j < n; ++j) {
@@ -427,22 +453,41 @@ LIBXS_API_INLINE double internal_libxs_predict_decompose_probe(
                 err += internal_libxs_predict_loss(model, (pred[j] - actual) / mad[j]);
               }
             }
+            if (NULL == model->sync_forest) diff = 0;
+            else if (LIBXS_PREDICT_RF == mode) model->sync_forest[nval] = err - before;
+            else {
+              const double d = err - before - model->sync_forest[nval];
+              diff += d;
+              square += d * d;
+            }
           }
           ++nval;
         }
       }
       LIBXS_PREDICT_FREE(dist, dist_pool);
       LIBXS_PREDICT_FREE(pred, pred_pool);
-      model->sync_partial[tid] = err;
+      model->sync_partial[tid * 3 + 0] = err;
+      model->sync_partial[tid * 3 + 1] = diff;
+      model->sync_partial[tid * 3 + 2] = square;
     }
     libxs_barrier_wait(barrier);
     if (0 != built && 0 < nval) {
-      double err = 0;
-      for (i = 0; i < ntasks; ++i) err += model->sync_partial[i];
+      double err = 0, diff = 0, square = 0;
+      for (i = 0; i < ntasks; ++i) {
+        err += model->sync_partial[i * 3 + 0];
+        diff += model->sync_partial[i * 3 + 1];
+        square += model->sync_partial[i * 3 + 2];
+      }
+      square -= diff * diff / nval; /* nval times the variance of a difference */
+      if (0 < square) err += LIBXS_PREDICT_TRIALZ * sqrt(square);
       result = err / ((double)nval * n);
     }
     libxs_barrier_wait(barrier); /* every task has read the partials */
     if (0 == tid) {
+      if (LIBXS_PREDICT_RF == mode && 0 == built) { /* nothing to measure others against */
+        LIBXS_PREDICT_FREE(model->sync_forest, model->sync_forest_pool);
+        model->sync_forest = NULL;
+      }
       libxs_predict_destroy(probe);
       model->sync_probe = NULL;
     }
@@ -478,14 +523,22 @@ LIBXS_API_INLINE void internal_libxs_predict_decompose_score(
     /* an ensemble's model holds the longest window, its decomposition is chosen where one model would be */
     const int wtrial = (0 < model->nmember && 0 < model->ens_wtrial)
       ? model->ens_wtrial : model->window;
-    for (c = tid; c < LIBXS_PREDICT_NCAND; c += ntasks) {
-      total[c] = 1e30;
-      if (0 != internal_libxs_predict_cand_ok(model, c)) {
+    const int nout = internal_libxs_predict_ts_trialsteps(model);
+    double* const persist = model->ts_cand_persist;
+    /* the team builds each candidate, as for a table: a forest alone outlasts all the others */
+    for (c = 0; c < LIBXS_PREDICT_NCAND; ++c) {
+      double err[INTERNAL_LIBXS_PREDICT_NBLEND] = { 0 };
+      const double s = (0 != internal_libxs_predict_cand_ok(model, c))
+        ? internal_libxs_predict_ts_window_probe_ex(barrier, model, model, wtrial, nfold,
+          internal_libxs_predict_cand_mode(c), nout, (NULL != persist) ? err : NULL,
+          0, tid, ntasks)
+        : 1e30;
+      if (0 == tid) {
+        total[c] = s;
         /* in its own slot: the weights of the winner then need no build of their own */
-        total[c] = internal_libxs_predict_ts_window_probe_ex(
-          NULL, NULL, model, wtrial, nfold, internal_libxs_predict_cand_mode(c),
-          (NULL != model->ts_cand_persist) ? (model->ts_cand_persist
-            + (size_t)c * 2 * LIBXS_PREDICT_PERSISTGRID) : NULL, 0, 0, 1);
+        if (NULL != persist) {
+          memcpy(persist + (size_t)c * INTERNAL_LIBXS_PREDICT_NBLEND, err, sizeof(err));
+        }
       }
     }
   }
@@ -538,6 +591,12 @@ LIBXS_API_INLINE void internal_libxs_predict_decompose_score(
             : 1e30;
           if (0 == tid) total[c] += s;
         }
+        libxs_barrier_wait(barrier); /* the forest's errors are this fold's */
+        if (0 == tid) {
+          LIBXS_PREDICT_FREE(model->sync_forest, model->sync_forest_pool);
+          model->sync_forest = NULL;
+        }
+        libxs_barrier_wait(barrier);
       }
     }
     /* the verdict is read before a later stage zeroes it again */
@@ -557,6 +616,11 @@ LIBXS_API_INLINE void internal_libxs_predict_decompose_score(
  * The candidate with the lowest total, or -1 where nothing was scoreable (see
  * internal_libxs_predict_cand_apply). Taken in candidate order by one task, so
  * the answer does not depend on how the scoring was distributed.
+ *
+ * Where the lines are to forecast alone (see internal_libxs_predict_ts_blend), the
+ * mode has no part in the answer and the plain one is taken: a forest would be
+ * grown for every step to no effect. Ranking the modes by the blend each ends up
+ * in was measured as well, and gained nothing on held-out data.
  */
 LIBXS_API_INLINE int internal_libxs_predict_decompose_reduce(
   const libxs_predict_t* model, const double total[])
@@ -569,7 +633,18 @@ LIBXS_API_INLINE int internal_libxs_predict_decompose_reduce(
       result = c;
     }
   }
-  LIBXS_UNUSED(model);
+  if (0 <= result && NULL != model->ts_cand_persist) {
+    const int blend = internal_libxs_predict_ts_blend(model,
+      model->ts_cand_persist + (size_t)result * INTERNAL_LIBXS_PREDICT_NBLEND);
+    if (LIBXS_PREDICT_LINEGRID - 1 == blend / LIBXS_PREDICT_PERSISTGRID) {
+      for (c = 0; c < LIBXS_PREDICT_NCAND; ++c) {
+        if (LIBXS_PREDICT_RAW == internal_libxs_predict_cand_mode(c) && 1e30 > total[c]) {
+          result = c;
+          break;
+        }
+      }
+    }
+  }
   return result;
 }
 
@@ -725,6 +800,7 @@ internal_libxs_predict_neighbors_prep(libxs_predict_t* model, int ntasks)
       probe->missing_mode = model->missing_mode;
       probe->rf_ntrees = model->rf_ntrees;
       probe->rf_depth = model->rf_depth;
+      internal_libxs_predict_cat_request(probe, model);
       /* ascending, so each task's strided share keeps the scan's order */
       for (i = 0; i < p; ++i) {
         if (0 == role[i]) {

@@ -60,8 +60,13 @@ Controls input processing and prediction strategy:
   build by trial (each is built on part of the corpus and scored
   on a held-back part: a class output by the Brier score of its
   class distribution with two classes and by its log-loss with more,
-  a quantity by its error; see `set_loss`). Read the chosen mode from
-  `libxs_predict_query_t::decompose`.
+  a quantity by its error; see `set_loss`). For a table, another
+  mode than RF must beat RF by two standard errors of their
+  difference. Where the lines forecast a series alone, RAW is taken,
+  as the mode has no part in the answer (see `set_series_lines`). A
+  series forecast of more than 12 steps is judged by 12 of them,
+  spread evenly; the model then forecasts every step.
+  Read the chosen mode from `libxs_predict_query_t::decompose`.
 - RAW (0): no decomposition, standard kNN (default).
 - SPREAD: sum/diff modes for anti-correlated pairs (2 series).
   Forward: sum = (A+B)/2, diff = (A-B)/2.
@@ -76,7 +81,19 @@ Controls input processing and prediction strategy:
 - RF: Random Forest per output, 64 trees by default (see
   `libxs_predict_set_forest`). An integral output spanning
   at most 128 levels is classified, any other output is
-  regressed. Persisted in save/load.
+  regressed. Unless the caller names the number of trees,
+  boosted trees (small trees grown one after another on what
+  is still wrong) join the forest: rows held back at build
+  (the latest of a series) choose the depth of these trees (4,
+  6 or 8), end the rounds, weigh both, and tell how much stored
+  rows equal to a query count. Inputs that are categories are
+  read by their levels too (see
+  `libxs_predict_set_category`). The boosted trees also try
+  sums and differences of two inputs and read them where the
+  held-back rows clearly gain by it. A linear model (logistic
+  for classes) gets a share of the answer where these rows gain
+  by that, mostly in small and noisy tables. Persisted in
+  save/load.
 - HKNN: hierarchical kNN. An output-aware partition replaces
   the clustering step; inference is kNN within each partition.
 
@@ -229,6 +246,8 @@ void libxs_predict_set_coordinate(libxs_predict_t* model,
   int coordinate);
 void libxs_predict_set_floor(libxs_predict_t* model, double floor);
 void libxs_predict_set_missing(libxs_predict_t* model, int enable);
+void libxs_predict_set_category(libxs_predict_t* model,
+  int input, int enable);
 void libxs_predict_set_forest(libxs_predict_t* model,
   int ntrees, int max_depth);
 ```
@@ -244,7 +263,8 @@ void libxs_predict_set_forest(libxs_predict_t* model,
 | `set_coordinate` | Coordinate an input contributes to the distance (`libxs_predict_coord_t`, default `LIBXS_PREDICT_AUTO_COORD`). |
 | `set_floor`   | Floor (0..1) the confidence rescalings pull toward; 0 (default) disables them. Persisted. |
 | `set_missing` | Non-zero: `load_csv` admits rows with an empty or unparsable input field as absent (NaN) instead of skipping them (default 0). Call before push. |
-| `set_forest`  | `LIBXS_PREDICT_RF` trees per output (ntrees>0, default 64) and depth (max_depth>0 fixed, 0 (default) derived from the entry count, <0 selected per output at build). Call before build; not persisted. |
+| `set_category` | Whether an input (negative: every input) is a category, whose values are names without an order: non-zero yes, 0 no, negative (default) found at build. The forest reads its levels beside its values, one input per level for up to 12 levels, otherwise how many rows hold the row's level; other modes read the values as they are. Found among inputs of whole numbers: with many levels where the rows per level jump from level to level (fingerprint decay), with few where a straight line over the levels does not explain the outputs. No series. Call before build; what the build settled on is persisted. |
+| `set_forest`  | `LIBXS_PREDICT_RF` trees per output (ntrees>0: that many, and neither boosted trees nor lines; default 64 with both) and depth (max_depth>0 fixed, 0 (default) derived from the entry count, <0 selected per output at build). Call before build; not persisted. |
 
 ```C
 typedef enum libxs_predict_coord_t {
@@ -287,6 +307,8 @@ void libxs_predict_set_series_bank(libxs_predict_t* model,
 void libxs_predict_set_series_ensemble(libxs_predict_t* model,
   int nwindow);
 void libxs_predict_set_series_persist(libxs_predict_t* model,
+  int enable);
+void libxs_predict_set_series_lines(libxs_predict_t* model,
   int enable);
 void libxs_predict_set_target(libxs_predict_t* model,
   int target);
@@ -345,11 +367,10 @@ several builds (see `LIBXS_PREDICT_WINDOW_FOLDS`).
   8 trees unless set_forest asked for a count, so the members
   cost a fraction of the model's build; the decomposition is
   chosen at the window a model without members would hold.
-  Off by default: five
-  windows lowered the forecast error of three of the four single
-  series the samples forecast by 3 to 23%, and raised it on the
-  fourth (where a forest at one window did best) and on two
-  series forecast together. Call before build.
+  Off by default, since every member adds to the build and to the
+  model: five windows lowered the forecast error of the four single
+  series the samples forecast by 2 to 11%, and raised it by 3% on
+  two series forecast together. Call before build.
 
 A series forecast is drawn toward the last value as far as held-back
 data says it should be. The build scores the forecast and its blends
@@ -364,6 +385,17 @@ info describes the model's own forecast. Not with a series
 differenced more than once. set_series_persist with 0 (or
 `LIBXS_PREDICT_PERSIST=0`) leaves forecasts as the model gives them,
 for a target the last value does not forecast, such as a variance.
+
+Lines share in the forecast the same way: a linear forecast from the
+window (of every series), which carries on a trend or a cycle that no
+stored window matches. The build fits it to what precedes each of
+these splits, and the share (0, 1/4, ..., 1) of least error is taken
+where it lowers the error by at least 1%, or by 5% beside an ensemble,
+which is better than the single model that is scored. A model that is
+to answer with the mean (`set_central`) has both decided by the squared
+error. There are no lines if a value is absent, if the window holds
+more than 1024 values, or if the series is short. set_series_lines with
+0 (or `LIBXS_PREDICT_LINES=0`) turns them off.
 
 When set_series has been called, push(lock, model, values, NULL)
 accumulates one timestep (nseries + naux values per call: the
@@ -555,12 +587,27 @@ void libxs_predict_get(const libxs_predict_t* model,
 
 double libxs_predict_get_weight(const libxs_predict_t* model,
   int index);
+
+int libxs_predict_neighbors(libxs_lock_t* lock,
+  const libxs_predict_t* model, const double inputs[], int output,
+  int indexes[], double weights[], int size);
 ```
 
 query fills a statistics struct (see `libxs_predict_query_t`
 below).
 get retrieves the i-th pushed entry (0-based), and get_weight
 its weight (1 unless set; 0 if there is no such entry).
+
+neighbors names the stored entries the answer of one output is
+read from: up to `size` positions as get takes them, heaviest
+first, with the weight of each in the vote (`weights` may be
+NULL), and returns their number. For a series, a position is the
+timestep at which the entry's window begins. Inputs equal to
+stored ones give those entries alone. An output that interpolates
+or blends clusters gets the nearest entries of the nearest
+cluster, which is then not all its value came from. A forest
+gives none, and the members of an ensemble are not asked; neither
+are the last value and the lines that share in a series forecast.
 
 `nscan` is the number of candidates a query scans in the worst
 case (the largest cluster); a model built with a single cluster
@@ -655,7 +702,11 @@ stores no global entry order, so it abstains from
 `libxs_predict_inverse` and from recency weighting, also after
 saving it again. Version 2 adds a CRC32 trailer, so a truncated
 or corrupted file is rejected. Version 3 carries the members of a
-series ensemble and the weight of the last value in a series forecast.
+series ensemble, the weight of the last value and the lines in a series
+forecast, and of a forest the boosted trees, the levels of its categories, and the
+pairs of inputs it reads. It also stores the trees of a forest packed
+(`libxs_vpack` at level 1, and thresholds and leaves as an index into
+the distinct values where that is smaller), without loss.
 
 ## CSV Import
 
@@ -827,7 +878,7 @@ All are read at build and default to the behavior without them.
 | Variable                        | Effect                                                              |
 | ------------------------------- | ------------------------------------------------------------------- |
 | `LIBXS_PREDICT_WINDOW_FOLDS`    | Held-back splits scored per candidate window when `set_series` is given a negative window (default 3, at least 1). |
-| `LIBXS_PREDICT_DECOMPOSE_FOLDS` | Folds scored per candidate when the decomposition or the coordinate is chosen by trial (default 3 for a series, 1 otherwise; 0 or less keeps the default). |
+| `LIBXS_PREDICT_DECOMPOSE_FOLDS` | Folds scored per candidate when the decomposition or the coordinate is chosen by trial (default 3 for a series, 1 otherwise; 0 or less keeps the default). The lines of a series are fitted for three folds and take no share with another number. |
 | `LIBXS_PREDICT_REFINE`          | Overrides `libxs_predict_set_refine` (same values). |
 | `LIBXS_PREDICT_REACH`           | Overrides `libxs_predict_set_reach` at build (same values, `none` for `LIBXS_PREDICT_REACH_NONE`). |
 | `LIBXS_PREDICT_FOCUS`           | Overrides `libxs_predict_set_focus` at build (same values, `none` for `LIBXS_PREDICT_FOCUS_NONE`). |
@@ -837,7 +888,10 @@ All are read at build and default to the behavior without them.
 | `LIBXS_PREDICT_PERSIST`         | 0 leaves a series forecast as the model gives it instead of drawing it toward the last value as far as the build measured (as `libxs_predict_set_series_persist` with 0). |
 | `LIBXS_PREDICT_GLOBAL`          | 0 lets a series query read the nearest windows of its cluster only, as before 2.1; by default it reads those of the whole series. |
 | `LIBXS_PREDICT_LOSS`            | Overrides `libxs_predict_set_loss` at build (same values; 0 resets both families). |
+| `LIBXS_PREDICT_CATEGORY`        | 0 leaves categories to `libxs_predict_set_category` alone: an input the caller said nothing about is none. |
+| `LIBXS_PREDICT_PAIRS`           | 0 keeps the boosted trees from trying sums and differences of two inputs. By default up to 16 are chosen by what they tell about the outputs beyond either input, and an output reads them where its held-back loss falls by more than two standard errors. No series. |
+| `LIBXS_PREDICT_LINES`           | 0 keeps the linear model out of the forest's answers. By default an output's held-back rows choose its share, half of which is taken if they gain by more than one standard error. Also turns off the lines of a series forecast (as `libxs_predict_set_series_lines`). |
 | `LIBXS_PREDICT_RF_FRONTIER`     | N > 0 builds each forest tree in up to N (at most 64) frontier parts; the trees are the same. Off by default. |
 | `LIBXS_PREDICT_RF_RANDOM`       | Split kind of a regression forest: 1 cuts at random points (extremely randomized trees), 0 at the best point; unset, it is scored per output at build. |
 | `LIBXS_PREDICT_RF_SEED`         | Seed of the forest's bootstraps, split trials and held-back rows (default 1013). Other seeds draw other forests of the same kind, to measure how much a result owes to the draw. |
-| `LIBXS_PREDICT_RF_RATE`         | Shrinkage of the forest's boosted corrections (default 0.1, applied to regression outputs). Setting it also enables corrections for classification outputs; 0 or less disables them. |
+| `LIBXS_PREDICT_RF_RATE`         | Step of the boosted trees that join a forest (default 0.05, at most 1); 0 or less leaves the forest alone. A forest of a named size corrects its leaves with this step instead (default 0.1): a quantity by default, a class only if the variable is set. |

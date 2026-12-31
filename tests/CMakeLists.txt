@@ -19,26 +19,30 @@ set(
   mhd
   mhd_png
   mhd_term
-  mix
   mpi
-  ngram
   pack
   perm
   perm_sort
   predict_blend
+  predict_boost
   predict_calib
+  predict_category
   predict_coord
   predict_focus
   predict_hknn_load
   predict_inverse
   predict_missing
   predict_neighbors
+  predict_line
+  predict_pair
   predict_persist
   predict_prob
+  predict_rank
   predict_reach
   predict_serial
   predict_series
   predict_shape
+  predict_tsline
   predict_unique
   predict_weights
   registry
@@ -59,7 +63,6 @@ set(
   headeronly
   matdiff
   memory
-  mix
   mpi
   pack
   str

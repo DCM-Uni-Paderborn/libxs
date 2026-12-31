@@ -294,7 +294,9 @@ the sum/diff modes of the two series (Tahiti alone is then read as it is).
 ### Data Source
 
 NOAA Climate Prediction Center (public domain).
-Fixed-width monthly sea level pressure (mb above 1000 mb).
+Fixed-width monthly sea level pressure (mb above 1000 mb). The files repeat
+the months as anomalies and as standardized anomalies; only the first table
+is read.
 
 
 ## predict_stock
@@ -309,11 +311,12 @@ PCA/SPREAD decomposition.
     columns    Comma-separated 0-based column indices (default: 1,2).
     vol        Forecast the squared daily log returns (percent squared)
                instead of the prices, as the neighbours' mean, without
-               differencing and without the blend with the last value. The
-               squared returns are read as ratios to their mean over the 250
-               days before (a year of trading days), and every forecast is
-               multiplied back: a level that slow follows a change of regime,
-               which the 20 days of a window would take for a spike. The
+               differencing and without the blend with the last value (lines
+               take a share where held-back data gains). The squared returns
+               are read as ratios to their mean over the 250 days before (a
+               year of trading days), and every forecast is multiplied back:
+               a level that slow follows a change of regime, which the 20
+               days of a window would take for a spike. The
                variance over the horizon is scored by MSE and QLIKE, next to
                the last value and the window's mean, and as the price interval
                it implies: the 5-day log return inside +-z times its root, at
@@ -458,6 +461,9 @@ and per-query local-correlation attention.
     WINDOW=n   Fix the window (default: auto). A negative value selects it by
                trial; WINDOW=-w also offers w as a candidate.
     BANK=n     Average the forecast over n views of the window (default: 1).
+    LIBXS_PREDICT_LINES=0
+               Leave out the lines: by default a linear forecast from the
+               window takes a share, chosen on held-back data at build.
 
 `xgb` overrides `compress` and is refused alongside `attend`, a decomposition,
 or `BANK`. The effective window applies to both models; `WINDOW=96` compares
